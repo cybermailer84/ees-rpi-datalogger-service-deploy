@@ -28,6 +28,7 @@ dort hinterlegten Sollstand selbst.
 | `install-services.sh` | systemd-Units, Schlüssel, Updater |
 | `install-update.sh` | Binaries von Hand aktualisieren |
 | `ees-update.sh` | automatisches Update, per Timer |
+| `ees-backup.sh` | sichert Konfiguration und Zählerskripte auf den FTP-Server |
 | `install-testadapter.sh` | Dummy-Adapter für Testaufbauten |
 | `keys/release-key.pub` | öffentlicher Schlüssel, gegen den Releases geprüft werden |
 

@@ -254,14 +254,16 @@ fi
 
 echo
 echo "-- Deploy-Skripte --"
-BENOETIGT=(ees-update.sh ees-set-variant.sh install-services.sh install-update.sh download_install_scripts.sh)
+BENOETIGT=(ees-update.sh ees-backup.sh ees-set-variant.sh install-services.sh install-update.sh download_install_scripts.sh)
 skripte_fehlen=false
 for s in "${BENOETIGT[@]}"; do
     [[ -f "$WORKDIR/$s" ]] && ok "$s" || { mangel "$s" "fehlt"; skripte_fehlen=true; }
 done
 
-# Ein vorhandenes, aber altes ees-update.sh nennt ees-set-variant.sh noch nicht.
-if [[ -f "$WORKDIR/ees-update.sh" ]] && ! grep -q 'ees-set-variant.sh' "$WORKDIR/ees-update.sh"; then
+# Ein vorhandenes, aber altes ees-update.sh nennt ees-set-variant.sh noch
+# nicht - oder sichert noch nicht nach jedem Update (ees-backup.sh).
+if [[ -f "$WORKDIR/ees-update.sh" ]] \
+   && ! { grep -q 'ees-set-variant.sh' "$WORKDIR/ees-update.sh" && grep -q 'ees-backup.sh' "$WORKDIR/ees-update.sh"; }; then
     warnung "ees-update.sh" "alter Stand"
     skripte_fehlen=true
 fi

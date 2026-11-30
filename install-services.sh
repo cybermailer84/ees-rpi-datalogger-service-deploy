@@ -207,6 +207,14 @@ else
   echo "HINWEIS: ees-update.sh nicht gefunden - automatische Updates bleiben aus." >&2
 fi
 
+# --- ees-backup.sh daneben: der Updater ruft es nach jedem Update auf ---
+if [[ -f "$SCRIPT_DIR/ees-backup.sh" && ! "$SCRIPT_DIR/ees-backup.sh" -ef "$WORKDIR/ees-backup.sh" ]]; then
+  echo "Schreibe $WORKDIR/ees-backup.sh"
+  install -m 755 -o "$TARGET_USER" -g "$TARGET_USER" "$SCRIPT_DIR/ees-backup.sh" "$WORKDIR/ees-backup.sh"
+elif [[ ! -f "$WORKDIR/ees-backup.sh" ]]; then
+  echo "HINWEIS: ees-backup.sh nicht gefunden - Geraetesicherung bleibt aus." >&2
+fi
+
 # --- ees-update.service (oneshot, als root -> darf den Dienst tauschen) ---
 if [[ -x "$UPDATER" ]]; then
 echo "Schreibe $UNIT_DIR/$UPD_UNIT"

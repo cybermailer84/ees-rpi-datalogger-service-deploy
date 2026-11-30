@@ -17,6 +17,12 @@
 # nicht zuruecknehmen; scheitert es, bleiben die neuen Binaries trotzdem aktiv
 # und der Lauf wird als fehlgeschlagen gemeldet.
 #
+# Geraetesicherung (ees-backup.sh): nach jedem Update werden Konfiguration und
+# Zaehlerskripte auf den FTP-Server gesichert. Zusaetzlich prueft jeder Lauf am
+# Ende, ob sich seit der letzten Sicherung etwas geaendert hat, und laedt nur
+# dann hoch - eine geaenderte Konfiguration steht damit spaetestens nach einem
+# Timer-Intervall auf dem Server. Eine gescheiterte Sicherung kippt kein Update.
+#
 # AUSFUEHRUNG: automatisch durch ees-update.timer (alle 15 Minuten, zufaellig
 # verzoegert). Von Hand zum Nachsehen:
 #
@@ -69,13 +75,17 @@ HEALTH_TIMEOUT="${EES_HEALTH_TIMEOUT:-60}"
 # Log unlesbar. Eine geaenderte Soll-Version hebt die Sperre sofort auf.
 RETRY_AFTER="${EES_RETRY_AFTER:-21600}"   # 6 Stunden
 
+# Obergrenze fuer eine Geraetesicherung. Ein haengender FTP-Server darf den
+# Updater nicht festhalten - der naechste Timer-Lauf versucht es erneut.
+BACKUP_TIMEOUT="${EES_BACKUP_TIMEOUT:-600}"
+
 DRY_RUN=false
 FORCE=false
 for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN=true ;;
         --force)   FORCE=true ;;
-        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unbekannte Option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -112,6 +122,58 @@ if [[ -z "$WORKDIR" ]]; then
 fi
 [[ -d "$WORKDIR" ]] || die "Arbeitsverzeichnis nicht gefunden: $WORKDIR
   Erwartet in EES_WORKDIR (setzt die systemd-Unit)."
+
+# --- Geraetesicherung und Aufraeumen am Ende jedes Laufs --------------------
+#
+# Liegt neben diesem Skript im Arbeitsverzeichnis (download_install_scripts.sh,
+# oder per Release und postinstall.sh).
+BACKUP_SCRIPT="${EES_BACKUP_SCRIPT:-$WORKDIR/ees-backup.sh}"
+SICHERUNG_ERLEDIGT=false
+SICHERUNG_HINWEIS=""
+
+geraetesicherung() {   # Argumente gehen an ees-backup.sh; liefert dessen Exit-Code
+    [[ -f "$BACKUP_SCRIPT" ]] || return 10
+    EES_WORKDIR="$WORKDIR" EES_SERVICE_PORT="$SERVICE_PORT" \
+        timeout "$BACKUP_TIMEOUT" bash "$BACKUP_SCRIPT" "$@"
+}
+
+# Nach einem Update vollstaendig sichern. Setzt SICHERUNG_HINWEIS fuer die
+# Rueckmeldung - leer, wenn alles geklappt hat.
+sicherung_nach_update() {
+    SICHERUNG_ERLEDIGT=true
+    local rc=0
+    geraetesicherung --grund "Update $CURRENT_VERSION -> ${INSTALLED_VERSION:-$TARGET_VERSION}" || rc=$?
+    case "$rc" in
+        0)   SICHERUNG_HINWEIS="" ;;
+        1)   SICHERUNG_HINWEIS="Geraetesicherung: Upload gescheitert, wird beim naechsten Timer-Lauf wiederholt" ;;
+        2)   SICHERUNG_HINWEIS="Geraetesicherung: Konfiguration nicht verwendbar, nichts gesichert" ;;
+        3)   SICHERUNG_HINWEIS="Geraetesicherung: Zugangsdaten /etc/ees/backup.env fehlen, nur lokal gesichert" ;;
+        10)  SICHERUNG_HINWEIS="Geraetesicherung: $BACKUP_SCRIPT fehlt" ;;
+        124) SICHERUNG_HINWEIS="Geraetesicherung: nach ${BACKUP_TIMEOUT}s abgebrochen, wird wiederholt" ;;
+        *)   SICHERUNG_HINWEIS="Geraetesicherung fehlgeschlagen (Exit-Code $rc)" ;;
+    esac
+    [[ -z "$SICHERUNG_HINWEIS" ]] || log "WARNUNG: $SICHERUNG_HINWEIS"
+}
+
+# Der Health-Check startet den Dienst neu, sobald /health nicht antwortet. Waehrend
+# des Tauschs wird er deshalb angehalten (siehe unten) - und in jedem Ausgang
+# wieder angeschaltet, sonst bleibt das Geraet ohne seine Selbstheilung zurueck.
+HC_WAS_ACTIVE=false
+restore_healthcheck() {
+    $HC_WAS_ACTIVE && systemctl start "$HC_TIMER" >/dev/null 2>&1 || true
+}
+
+# In jedem Ausgang, auch nach einem Fehler: Health-Check wieder an, und
+# nachsehen, ob sich Konfiguration oder Zaehlerskripte seit der letzten
+# Sicherung geaendert haben. Ohne Aenderung ist das ein /config-Abruf und ein
+# paar Pruefsummen - nichts wird geschrieben oder uebertragen.
+am_ende() {
+    restore_healthcheck
+    $DRY_RUN && return 0
+    $SICHERUNG_ERLEDIGT && return 0
+    geraetesicherung --falls-geaendert || true
+}
+trap am_ende EXIT
 
 # --- Konfiguration lesen ----------------------------------------------------
 #
@@ -485,12 +547,7 @@ fi
 # das wuerde er waehrend des Tauschs tun und dabei ein halb ersetztes Binary
 # starten. Also Timer anhalten - und in jedem Ausgang wieder anschalten, sonst
 # bleibt das Geraet ohne seine Selbstheilung zurueck.
-HC_WAS_ACTIVE=false
 systemctl is-active --quiet "$HC_TIMER" && HC_WAS_ACTIVE=true
-restore_healthcheck() {
-    $HC_WAS_ACTIVE && systemctl start "$HC_TIMER" >/dev/null 2>&1 || true
-}
-trap restore_healthcheck EXIT
 
 $HC_WAS_ACTIVE && { log "Halte $HC_TIMER an."; systemctl stop "$HC_TIMER"; }
 
@@ -582,7 +639,10 @@ if [[ -f "$TMP_DIR/$POSTINSTALL" ]]; then
         log "  Programmstand $INSTALLED_VERSION laeuft und bleibt aktiv."
         rm -rf "$TMP_DIR" "$BACKUP_DIR"
         rm -f "$FAIL_MARKER"
-        report failed "$reason. Das Update auf $INSTALLED_VERSION selbst lief durch, das Programm laeuft. Ausgabe: $(tail -c 2000 <<<"$script_output")"
+        # Gesichert wird trotzdem: Das Programm laeuft, und gerade nach einem
+        # halb gelungenen Nachlauf will man den Stand des Geraetes kennen.
+        sicherung_nach_update
+        report failed "$reason. Das Update auf $INSTALLED_VERSION selbst lief durch, das Programm laeuft.${SICHERUNG_HINWEIS:+ $SICHERUNG_HINWEIS.} Ausgabe: $(tail -c 2000 <<<"$script_output")"
         exit 1
     fi
 
@@ -591,5 +651,9 @@ fi
 
 rm -rf "$TMP_DIR" "$BACKUP_DIR" "$FAIL_MARKER"
 
+# Nach dem Nachlauf-Skript: Es kann Konfiguration oder Skripte veraendert haben,
+# gesichert wird der Stand, mit dem das Geraet tatsaechlich weiterlaeuft.
+sicherung_nach_update
+
 log "Update erfolgreich: $CURRENT_VERSION -> $INSTALLED_VERSION"
-report success "Update $CURRENT_VERSION -> $INSTALLED_VERSION erfolgreich"
+report success "Update $CURRENT_VERSION -> $INSTALLED_VERSION erfolgreich${SICHERUNG_HINWEIS:+. $SICHERUNG_HINWEIS}"
