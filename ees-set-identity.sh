@@ -47,7 +47,9 @@
 #   -u  Heartbeat-URL setzen (sonst bleibt sie).
 #   -p  Port des app-service   (Vorgabe: 8000)
 #   -l  Mitgebrachte Messwerte und das Fehlerprotokoll der Vorlage loeschen.
-#   -V  Kein VPN-Zertifikat holen.
+#   -V  Kein VPN-Zertifikat holen. Sonst fragt das Script nach Benutzer und
+#       Passwort des Zertifikatsordners (dieselben wie fuer die
+#       Geraetesicherungen im Web), gespeichert wird beides nicht.
 #   -Z  Zeichensatz nicht anfassen.
 #   -r  Am Ende neu starten. Noetig ist der Neustart in jedem Fall - erst
 #       danach gelten Hostname, machine-id und das neue VPN-Zertifikat.
@@ -71,7 +73,10 @@ WORKDIR="${EES_WORKDIR:-}"
 # Nur fuer den Test: legt /etc und /var unter ein anderes Verzeichnis.
 ROOT="${EES_ROOT:-}"
 STATE_DIR="$ROOT/var/lib/ees"
-VPN_BASE="${EES_VPN_BASE:-https://ees.itc-haas.at/smartnode/ressources/vpn/vpncert/rpi}"
+VPN_BASE="${EES_VPN_BASE:-https://ees.itc-haas.at/update/VPN}"
+# Ohne Terminal (Test, Automatik) aus der Umgebung, sonst wird gefragt.
+VPN_USER="${EES_VPN_USER:-}"
+VPN_PASS="${EES_VPN_PASS:-}"
 DASHBOARD_HOST="dashboard.ees-austria.at"
 # Wie lange auf die Meldung im Dashboard gewartet wird. Der Dienst sendet
 # sofort nach dem Setzen der Konfiguration; laenger als ein paar Sekunden
@@ -85,7 +90,7 @@ WERKSVORGABE="rpi_bi_gs27_schule"
 
 APP_UNIT="ees-app-service.service"
 
-usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while getopts ":k:w:u:p:lVZrynh" opt; do
     case "$opt" in
@@ -423,6 +428,43 @@ if ! $JA; then
     [[ "$antwort" == [jJyY] ]] || { echo "Abgebrochen."; exit 0; }
 fi
 
+# --- Zugang zum VPN-Archiv ---------------------------------------------------
+
+# Ueber die Standardeingabe statt mit -u: So steht das Passwort nicht in der
+# Prozessliste.
+vpn_curl() {
+    local u="$VPN_USER:$VPN_PASS"
+    u="${u//\\/\\\\}"; u="${u//\"/\\\"}"
+    printf 'user = "%s"\n' "$u" | curl -K - "$@"
+}
+
+# Vor der ersten Aenderung: Ein falsches Passwort oder ein fehlendes Archiv
+# soll kein halb umgestelltes Geraet hinterlassen.
+if $MIT_VPN && ! $VPN_DA; then
+    step "Zugang zum VPN-Archiv"
+    vpn_url="$VPN_BASE/$NEU_ID.tar.gz"
+    for versuch in 1 2 3; do
+        if [[ -z "$VPN_USER" || -z "$VPN_PASS" ]]; then
+            [[ -t 0 ]] || die "Kein Zugang zum VPN-Archiv angegeben und kein Terminal zum Fragen.
+  Ohne VPN weiter:  -V   Es wurde nichts geaendert."
+            read -rp  "Benutzer: " VPN_USER
+            read -rsp "Passwort: " VPN_PASS; echo
+        fi
+        code="$(vpn_curl -sIL --max-time 20 -o /dev/null -w '%{http_code}' "$vpn_url" || true)"
+        [[ "$code" == 401 && -t 0 && $versuch -lt 3 ]] || break
+        echo "Benutzer oder Passwort falsch."
+        VPN_USER=""; VPN_PASS=""
+    done
+    case "$code" in
+        200) log "Archiv fuer $NEU_ID gefunden." ;;
+        401) die "Benutzer oder Passwort falsch (HTTP 401). Es wurde nichts geaendert." ;;
+        404) die "Kein VPN-Archiv fuer $NEU_ID auf dem Server: $vpn_url
+  Dort ablegen oder ohne VPN weiter:  -V   Es wurde nichts geaendert." ;;
+        *)   die "VPN-Archiv nicht erreichbar (HTTP $code): $vpn_url
+  Ohne VPN weiter:  -V   Es wurde nichts geaendert." ;;
+    esac
+fi
+
 ZEIT="$(date '+%Y%m%d-%H%M%S')"
 ABLAGE="$STATE_DIR/identitaet-$ZEIT-vorher-$ALT_ID"
 mkdir -p "$ABLAGE"
@@ -537,11 +579,10 @@ elif $VPN_DA; then
 else
     vpn_tmp="$(mktemp -d)"
     trap 'rm -f "$tmp"; rm -rf "$vpn_tmp"' EXIT
-    url="$VPN_BASE/$NEU_ID.tar.gz"
-    log "Lade $url"
-    curl -fsSL --retry 3 --max-time 60 -o "$vpn_tmp/vpn.tar.gz" "$url" \
-        || die "VPN-Zertifikat nicht ladbar: $url
-  Liegt es fuer $NEU_ID schon auf dem Server? Ohne VPN weiter:  -V
+    log "Lade $vpn_url"
+    vpn_curl -fsSL --retry 3 --max-time 60 -o "$vpn_tmp/vpn.tar.gz" "$vpn_url" \
+        || die "VPN-Zertifikat nicht ladbar: $vpn_url
+  Ohne VPN weiter:  -V
   Konfiguration, Hostname und Crontab sind bereits umgestellt; ein erneuter
   Aufruf setzt hier fort."
     tar -xzf "$vpn_tmp/vpn.tar.gz" -C "$vpn_tmp" --no-same-owner \
